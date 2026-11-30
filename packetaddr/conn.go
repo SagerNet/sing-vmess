@@ -79,9 +79,7 @@ func (c *PacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) er
 		buffer.Release()
 		return E.Extend(ErrFqdnUnsupported, destination.Fqdn)
 	}
-	headerLen := AddressSerializer.AddrPortLen(destination)
-	buffer = N.ReadWaitOptions{FrontHeadroom: headerLen}.Copy(buffer)
-	header := buf.With(buffer.ExtendHeader(headerLen))
+	header := buf.With(buffer.ExtendHeader(AddressSerializer.AddrPortLen(destination)))
 	err := AddressSerializer.WriteAddrPort(header, destination)
 	if err != nil {
 		buffer.Release()
