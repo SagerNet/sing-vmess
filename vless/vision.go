@@ -21,29 +21,39 @@ import (
 	N "github.com/sagernet/sing/common/network"
 )
 
-var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr)
+var tlsRegistry []func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer)
 
 func init() {
-	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer uintptr) {
+	tlsRegistry = append(tlsRegistry, func(conn net.Conn) (loaded bool, netConn net.Conn, reflectType reflect.Type, reflectPointer unsafe.Pointer) {
 		tlsConn, loaded := N.CastReader[*tls.Conn](conn)
 		if !loaded {
 			return
 		}
-		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), uintptr(unsafe.Pointer(tlsConn))
+		return true, tlsConn.NetConn(), reflect.TypeOf(tlsConn).Elem(), unsafe.Pointer(tlsConn)
 	})
 }
 
 const xrayChunkSize = 8192
 
+var (
+	_ N.EarlyReader        = (*VisionConn)(nil)
+	_ N.EarlyWriter        = (*VisionConn)(nil)
+	_ N.ReaderWithUpstream = (*VisionConn)(nil)
+	_ N.WithUpstreamReader = (*VisionConn)(nil)
+	_ N.WriterWithUpstream = (*VisionConn)(nil)
+	_ N.WithUpstreamWriter = (*VisionConn)(nil)
+)
+
 type VisionConn struct {
 	net.Conn
-	reader      *bufio.ChunkReader
-	writer      N.VectorisedWriter
-	writeAccess sync.Mutex
-	input       *bytes.Reader
-	rawInput    *bytes.Buffer
-	netConn     net.Conn
-	logger      logger.Logger
+	reader       *bufio.ChunkReader
+	writer       N.VectorisedWriter
+	writeAccess  sync.Mutex
+	filterAccess sync.Mutex
+	input        *bytes.Reader
+	rawInput     *bytes.Buffer
+	netConn      net.Conn
+	logger       logger.Logger
 
 	userUUID               [16]byte
 	isTLS                  bool
@@ -54,6 +64,8 @@ type VisionConn struct {
 	enableXTLS             bool
 	isPadding              bool
 	directWrite            atomic.Bool
+	directWriteReady       atomic.Bool
+	writeHandshakeDone     atomic.Bool
 	writeUUID              bool
 	withinPaddingBuffers   bool
 	remainingContent       int
@@ -62,6 +74,8 @@ type VisionConn struct {
 	paddingHeader          [5]byte
 	paddingHeaderLen       int
 	directRead             bool
+	directReadReady        atomic.Bool
+	readHandshakeDone      atomic.Bool
 	remainingBuffers       []*buf.Buffer
 }
 
@@ -69,7 +83,7 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 	var (
 		loaded         bool
 		reflectType    reflect.Type
-		reflectPointer uintptr
+		reflectPointer unsafe.Pointer
 		netConn        net.Conn
 	)
 	for _, tlsCreator := range tlsRegistry {
@@ -87,8 +101,8 @@ func NewVisionConn(conn net.Conn, tlsConn net.Conn, userUUID [16]byte, logger lo
 		Conn:     conn,
 		reader:   bufio.NewChunkReader(conn, xrayChunkSize),
 		writer:   bufio.NewVectorisedWriter(conn),
-		input:    (*bytes.Reader)(unsafe.Pointer(reflectPointer + input.Offset)),
-		rawInput: (*bytes.Buffer)(unsafe.Pointer(reflectPointer + rawInput.Offset)),
+		input:    (*bytes.Reader)(unsafe.Add(reflectPointer, input.Offset)),
+		rawInput: (*bytes.Buffer)(unsafe.Add(reflectPointer, rawInput.Offset)),
 		netConn:  netConn,
 		logger:   logger,
 
@@ -117,6 +131,14 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 				break
 			}
 		}
+		if len(c.remainingBuffers) == 0 {
+			if c.directRead {
+				c.directReadReady.Store(true)
+				c.readHandshakeDone.Store(true)
+			} else if !c.withinPaddingBuffers && !c.needFilterTLS() {
+				c.readHandshakeDone.Store(true)
+			}
+		}
 		if n > 0 {
 			return
 		}
@@ -138,7 +160,7 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 			}
 			bufferBytes = chunkBuffer.Bytes()
 		}
-		if c.withinPaddingBuffers || c.numberOfPacketToFilter > 0 {
+		if c.withinPaddingBuffers || c.needFilterTLS() {
 			buffers := c.unPadding(bufferBytes)
 			if chunkBuffer != nil {
 				chunkBuffer.Reset()
@@ -156,14 +178,17 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 					if err != nil {
 						return 0, err
 					}
-					buffers = append(buffers, buf.As(inputBuffer))
+					if len(inputBuffer) > 0 {
+						buffers = append(buffers, buf.As(inputBuffer))
+					}
 
 					rawInputBuffer, err := io.ReadAll(c.rawInput)
 					if err != nil {
 						return 0, err
 					}
-
-					buffers = append(buffers, buf.As(rawInputBuffer))
+					if len(rawInputBuffer) > 0 {
+						buffers = append(buffers, buf.As(rawInputBuffer))
+					}
 
 					c.logger.Trace("XtlsRead readV")
 				} else if c.currentCommand == commandPaddingContinue {
@@ -176,13 +201,13 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 			} else {
 				c.withinPaddingBuffers = false
 			}
-			if c.numberOfPacketToFilter > 0 {
+			if c.needFilterTLS() {
 				c.filterTLS(buf.ToSliceMulti(buffers))
 			}
 			c.remainingBuffers = buffers
 			continue
 		} else {
-			if c.numberOfPacketToFilter > 0 {
+			if c.needFilterTLS() {
 				c.filterTLS([][]byte{bufferBytes})
 			}
 			if chunkBuffer != nil {
@@ -190,15 +215,21 @@ func (c *VisionConn) Read(p []byte) (n int, err error) {
 				chunkBuffer.Reset() // chunkBuffer should not be release and only reused after c.remainingBuffers be emptied, so must reset at here
 				continue
 			}
+			if !c.withinPaddingBuffers && !c.needFilterTLS() {
+				c.readHandshakeDone.Store(true)
+			}
 			return
 		}
 	}
 }
 
 func (c *VisionConn) Write(p []byte) (n int, err error) {
+	if len(p) == 0 && !N.NeedHandshakeForWrite(c.Conn) {
+		return 0, nil
+	}
 	c.writeAccess.Lock()
 	defer c.writeAccess.Unlock()
-	if c.numberOfPacketToFilter > 0 {
+	if c.needFilterTLS() {
 		c.filterTLS([][]byte{p})
 	}
 	if c.isPadding {
@@ -206,22 +237,23 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 		buffers := reshapeBuffer(p)
 		var specIndex int
 		for i, buffer := range buffers {
-			if c.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+			isTLS, isTLS12orAbove, enableXTLS, packetsLeft := c.tlsFilterState()
+			if isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
 				var command byte = commandPaddingEnd
-				if c.enableXTLS {
+				if enableXTLS {
 					c.directWrite.Store(true)
 					specIndex = i
 					command = commandPaddingDirect
 				}
 				c.isPadding = false
-				buffers[i] = c.padding(buffer, command)
+				buffers[i] = c.padding(buffer, command, isTLS)
 				break
-			} else if !c.isTLS12orAbove && c.numberOfPacketToFilter <= 1 {
+			} else if !isTLS12orAbove && packetsLeft <= 1 {
 				c.isPadding = false
-				buffers[i] = c.padding(buffer, commandPaddingEnd)
+				buffers[i] = c.padding(buffer, commandPaddingEnd, isTLS)
 				break
 			}
-			buffers[i] = c.padding(buffer, commandPaddingContinue)
+			buffers[i] = c.padding(buffer, commandPaddingContinue, isTLS)
 		}
 		if c.directWrite.Load() {
 			encryptedBuffer := buffers[:specIndex+1]
@@ -241,6 +273,12 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 		}
 		if err == nil {
 			n = inputLen
+			if c.directWrite.Load() {
+				c.directWriteReady.Store(true)
+				c.writeHandshakeDone.Store(true)
+			} else if !c.isPadding {
+				c.writeHandshakeDone.Store(true)
+			}
 		}
 		return
 	}
@@ -251,7 +289,21 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 	}
 }
 
+func (c *VisionConn) needFilterTLS() bool {
+	c.filterAccess.Lock()
+	defer c.filterAccess.Unlock()
+	return c.numberOfPacketToFilter > 0
+}
+
+func (c *VisionConn) tlsFilterState() (isTLS, isTLS12orAbove, enableXTLS bool, packetsLeft int) {
+	c.filterAccess.Lock()
+	defer c.filterAccess.Unlock()
+	return c.isTLS, c.isTLS12orAbove, c.enableXTLS, c.numberOfPacketToFilter
+}
+
 func (c *VisionConn) filterTLS(buffers [][]byte) {
+	c.filterAccess.Lock()
+	defer c.filterAccess.Unlock()
 	for _, buffer := range buffers {
 		c.numberOfPacketToFilter--
 		if len(buffer) > 6 {
@@ -301,13 +353,13 @@ func (c *VisionConn) filterTLS(buffers [][]byte) {
 	}
 }
 
-func (c *VisionConn) padding(buffer *buf.Buffer, command byte) *buf.Buffer {
+func (c *VisionConn) padding(buffer *buf.Buffer, command byte, isTLS bool) *buf.Buffer {
 	contentLen := 0
 	paddingLen := 0
 	if buffer != nil {
 		contentLen = buffer.Len()
 	}
-	if contentLen < 900 && c.isTLS {
+	if contentLen < 900 && isTLS {
 		l, _ := rand.Int(rand.Reader, big.NewInt(500))
 		paddingLen = int(l.Int64()) + 900 - contentLen
 	} else {
@@ -401,7 +453,37 @@ func (c *VisionConn) Close() error {
 }
 
 func (c *VisionConn) NeedAdditionalReadDeadline() bool {
-	return true
+	return !c.directReadReady.Load()
+}
+
+func (c *VisionConn) NeedHandshakeForRead() bool {
+	return !c.readHandshakeDone.Load()
+}
+
+func (c *VisionConn) NeedHandshakeForWrite() bool {
+	return !c.writeHandshakeDone.Load()
+}
+
+func (c *VisionConn) ReaderReplaceable() bool {
+	return c.directReadReady.Load()
+}
+
+func (c *VisionConn) UpstreamReader() any {
+	if c.directReadReady.Load() {
+		return c.netConn
+	}
+	return c.Conn
+}
+
+func (c *VisionConn) WriterReplaceable() bool {
+	return c.directWriteReady.Load()
+}
+
+func (c *VisionConn) UpstreamWriter() any {
+	if c.directWriteReady.Load() {
+		return c.netConn
+	}
+	return c.Conn
 }
 
 func (c *VisionConn) Upstream() any {
