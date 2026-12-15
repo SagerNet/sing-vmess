@@ -68,7 +68,6 @@ type VisionConn struct {
 	enableXTLS             bool
 	isPadding              bool
 	directWrite            atomic.Bool
-	closed                 atomic.Bool
 	readState              atomic.Uint32
 	writeState             atomic.Uint32
 	writeUUID              bool
@@ -292,9 +291,6 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 				return
 			}
 			c.isPadding = false
-			if c.closed.Load() {
-				return 0, net.ErrClosed
-			}
 			buffers = buffers[specIndex+1:]
 			c.writer = bufio.NewVectorisedWriter(c.netConn)
 			if len(buffers) > 0 {
@@ -308,9 +304,7 @@ func (c *VisionConn) Write(p []byte) (n int, err error) {
 		if err == nil {
 			n = inputLen
 			if switchToDirect {
-				if !c.closed.Load() {
-					c.writeState.Store(visionStateDirect)
-				}
+				c.writeState.Store(visionStateDirect)
 			} else if endPadding {
 				c.isPadding = false
 				c.writeState.Store(visionStateEnded)
@@ -468,7 +462,6 @@ func (c *VisionConn) unPadding(buffer []byte) []*buf.Buffer {
 }
 
 func (c *VisionConn) Close() error {
-	c.closed.Store(true)
 	if c.directWrite.Load() {
 		return c.netConn.Close()
 	}
@@ -484,7 +477,7 @@ func (c *VisionConn) NeedHandshakeForWrite() bool {
 }
 
 func (c *VisionConn) SyscallConnForRead() syscall.RawConn {
-	if c.readState.Load() != visionStateDirect || c.closed.Load() {
+	if c.readState.Load() != visionStateDirect {
 		return nil
 	}
 	tcpConn, ok := N.CastReader[*net.TCPConn](c.netConn)
@@ -499,7 +492,7 @@ func (c *VisionConn) SyscallConnForRead() syscall.RawConn {
 }
 
 func (c *VisionConn) SyscallConnForWrite() syscall.RawConn {
-	if c.writeState.Load() != visionStateDirect || c.closed.Load() {
+	if c.writeState.Load() != visionStateDirect {
 		return nil
 	}
 	tcpConn, ok := N.CastWriter[*net.TCPConn](c.netConn)
