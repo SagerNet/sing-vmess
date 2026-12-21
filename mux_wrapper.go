@@ -44,6 +44,7 @@ func (c *MuxConnWrapper) Read(p []byte) (n int, err error) {
 			return 0, E.New("unexpected frame new")
 		case StatusKeep, StatusKeepAlive:
 		case StatusEnd:
+			c.Conn.Close()
 			return 0, io.EOF
 		default:
 			return 0, E.New("unexpected frame: ", status)
