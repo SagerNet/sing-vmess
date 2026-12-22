@@ -266,7 +266,10 @@ func (c *rawClientConn) writeHandshake(payload []byte) error {
 		newAesGcm(lengthKey).Seal(headerLenBuffer.Index(0), lengthNonce, headerLenBuffer.Bytes(), authId)
 
 		headerBuffer := buf.With(requestBuffer.Extend(headerLen + CipherOverhead))
-		c.encodeHeader(headerBuffer, paddingLen)
+		err := c.encodeHeader(headerBuffer, paddingLen)
+		if err != nil {
+			return err
+		}
 		headerKey := KDF(c.key[:], KDFSaltConstVMessHeaderPayloadAEADKey, authId, connectionNonce)[:16]
 		headerNonce := KDF(c.key[:], KDFSaltConstVMessHeaderPayloadAEADIV, authId, connectionNonce)[:12]
 		newAesGcm(headerKey).Seal(headerBuffer.Index(0), headerNonce, headerBuffer.Bytes(), authId)
@@ -279,7 +282,7 @@ func (c *rawClientConn) writeHandshake(payload []byte) error {
 		} else {
 			writer = c.Conn
 		}
-		_, err := writer.Write(requestBuffer.Bytes())
+		_, err = writer.Write(requestBuffer.Bytes())
 		if err != nil {
 			return err
 		}
