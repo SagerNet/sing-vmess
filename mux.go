@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -50,9 +51,11 @@ type serverSession struct {
 }
 
 type serverStream struct {
+	sessionID   uint16
 	network     byte
 	destination M.Socksaddr
 	pipe        *io.PipeWriter
+	closed      atomic.Bool
 }
 
 func (c *serverSession) recvLoop(cancel context.CancelCauseFunc) error {
@@ -123,9 +126,10 @@ func (c *serverSession) recv() error {
 	case StatusNew:
 		pipeIn, pipeOut := io.Pipe()
 		stream = &serverStream{
-			network,
-			destination,
-			pipeOut,
+			sessionID:   sessionID,
+			network:     network,
+			destination: destination,
+			pipe:        pipeOut,
 		}
 		c.streamAccess.Lock()
 		c.streams[sessionID] = stream
@@ -138,14 +142,14 @@ func (c *serverSession) recv() error {
 		go func() {
 			if network == NetworkTCP {
 				conn := &serverMuxConn{
-					sessionID,
+					stream,
 					pipeIn,
 					c,
 				}
 				c.handler.NewConnectionEx(c.ctx, conn, c.source, destination, nil)
 			} else {
 				conn := &serverMuxPacketConn{
-					sessionID,
+					stream,
 					pipeIn,
 					c,
 					destination,
@@ -154,18 +158,16 @@ func (c *serverSession) recv() error {
 			}
 		}()
 	case StatusKeep:
-		var loaded bool
-		c.streamAccess.Lock()
-		stream, loaded = c.streams[sessionID]
-		c.streamAccess.Unlock()
-		if !loaded {
-			go c.syncClose(sessionID, true)
-		}
+		stream = c.loadStream(sessionID)
 	case StatusEnd:
-		if option&OptionError == OptionError {
-			err = E.New("remote closed wth error")
+		endedStream := c.loadStream(sessionID)
+		if endedStream != nil {
+			err = net.ErrClosed
+			if option&OptionError == OptionError {
+				err = E.New("remote closed with error")
+			}
+			c.localClose(endedStream, err)
 		}
-		c.localClose(sessionID, err)
 	case StatusKeepAlive:
 	default:
 		return E.New("bad session status: ", status)
@@ -201,7 +203,7 @@ func (c *serverSession) recv() error {
 	}
 
 	err = c.recvTo(stream, data, destination)
-	if err != nil && c.localClose(sessionID, err) {
+	if err != nil && c.localClose(stream, err) {
 		go c.syncClose(sessionID, true)
 	}
 	return nil
@@ -233,23 +235,37 @@ func (c *serverSession) writeBuffer(buffer *buf.Buffer) error {
 	return c.writer.WriteBuffer(buffer)
 }
 
-func (c *serverSession) close(sessionID uint16) error {
-	if c.localClose(sessionID, nil) {
-		return c.syncClose(sessionID, false)
+func (c *serverSession) writeStream(stream *serverStream, buffer *buf.Buffer) error {
+	if stream.closed.Load() {
+		buffer.Release()
+		return net.ErrClosed
+	}
+	return c.writeBuffer(buffer)
+}
+
+func (c *serverSession) loadStream(sessionID uint16) *serverStream {
+	c.streamAccess.RLock()
+	defer c.streamAccess.RUnlock()
+	return c.streams[sessionID]
+}
+
+func (c *serverSession) close(stream *serverStream) error {
+	if c.localClose(stream, nil) {
+		return c.syncClose(stream.sessionID, false)
 	}
 	return nil
 }
 
-func (c *serverSession) localClose(sessionID uint16, err error) bool {
-	var closed bool
+func (c *serverSession) localClose(stream *serverStream, err error) bool {
 	c.streamAccess.Lock()
-	if session, loaded := c.streams[sessionID]; loaded {
-		delete(c.streams, sessionID)
-		_ = session.pipe.CloseWithError(err)
-		closed = true
+	defer c.streamAccess.Unlock()
+	if c.streams[stream.sessionID] != stream {
+		return false
 	}
-	c.streamAccess.Unlock()
-	return closed
+	delete(c.streams, stream.sessionID)
+	stream.closed.Store(true)
+	_ = stream.pipe.CloseWithError(err)
+	return true
 }
 
 func (c *serverSession) syncClose(sessionID uint16, hasError bool) error {
@@ -268,9 +284,9 @@ func (c *serverSession) syncClose(sessionID uint16, hasError bool) error {
 }
 
 type serverMuxConn struct {
-	sessionID uint16
-	pipe      *io.PipeReader
-	session   *serverSession
+	stream  *serverStream
+	pipe    *io.PipeReader
+	session *serverSession
 }
 
 func (c *serverMuxConn) Read(b []byte) (n int, err error) {
@@ -286,12 +302,12 @@ func (c *serverMuxConn) WriteBuffer(buffer *buf.Buffer) error {
 	header := buf.With(buffer.ExtendHeader(8))
 	common.Must(
 		binary.Write(header, binary.BigEndian, uint16(4)),
-		binary.Write(header, binary.BigEndian, c.sessionID),
+		binary.Write(header, binary.BigEndian, c.stream.sessionID),
 		binary.Write(header, binary.BigEndian, uint8(StatusKeep)),
 		binary.Write(header, binary.BigEndian, uint8(OptionData)),
 		binary.Write(header, binary.BigEndian, uint16(dataLen)),
 	)
-	return c.session.writeBuffer(buffer)
+	return c.session.writeStream(c.stream, buffer)
 }
 
 func (c *serverMuxConn) FrontHeadroom() int {
@@ -303,7 +319,7 @@ func (c *serverMuxConn) RearHeadroom() int {
 }
 
 func (c *serverMuxConn) Close() error {
-	return c.session.close(c.sessionID)
+	return c.session.close(c.stream)
 }
 
 func (c *serverMuxConn) LocalAddr() net.Addr {
@@ -333,7 +349,7 @@ func (c *serverMuxConn) NeedAdditionalReadDeadline() bool {
 var _ PacketConn = (*serverMuxPacketConn)(nil)
 
 type serverMuxPacketConn struct {
-	sessionID   uint16
+	stream      *serverStream
 	pipe        *io.PipeReader
 	session     *serverSession
 	destination M.Socksaddr
@@ -396,7 +412,7 @@ func (c *serverMuxPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 	header := buf.With(buffer.ExtendHeader(9 + AddressSerializer.AddrPortLen(destination)))
 	common.Must(
 		binary.Write(header, binary.BigEndian, uint16(5+AddressSerializer.AddrPortLen(destination))),
-		binary.Write(header, binary.BigEndian, c.sessionID),
+		binary.Write(header, binary.BigEndian, c.stream.sessionID),
 		binary.Write(header, binary.BigEndian, uint8(StatusKeep)),
 		binary.Write(header, binary.BigEndian, uint8(OptionData)),
 		binary.Write(header, binary.BigEndian, uint8(NetworkUDP)),
@@ -407,7 +423,7 @@ func (c *serverMuxPacketConn) WritePacket(buffer *buf.Buffer, destination M.Sock
 		return err
 	}
 	common.Must(binary.Write(header, binary.BigEndian, uint16(dataLen)))
-	return c.session.writeBuffer(buffer)
+	return c.session.writeStream(c.stream, buffer)
 }
 
 func (c *serverMuxPacketConn) FrontHeadroom() int {
@@ -419,7 +435,7 @@ func (c *serverMuxPacketConn) RearHeadroom() int {
 }
 
 func (c *serverMuxPacketConn) Close() error {
-	return c.session.close(c.sessionID)
+	return c.session.close(c.stream)
 }
 
 func (c *serverMuxPacketConn) LocalAddr() net.Addr {
